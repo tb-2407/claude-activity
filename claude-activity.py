@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Count Claude Code user prompts per day and publish them as activity.json.
 
-Reads ~/.claude/projects/**/*.jsonl, counts real user prompts per calendar day
-(Europe/Berlin), merges with the existing activity.json (keeping the higher
-value per day) and pushes the file to GitHub if the numbers changed.
+Reads ~/.claude/projects/**/*.jsonl and ~/.claude/history.jsonl, counts real
+user prompts per calendar day (Europe/Berlin), merges with the existing
+activity.json (keeping the highest value per day) and pushes the file to
+GitHub if the numbers changed.
 
 Standard library only. Never prints anything and never raises.
 """
@@ -23,6 +24,8 @@ ACTIVITY_FILE = REPO_DIR / "activity.json"
 LAST_PUSH_FILE = REPO_DIR / ".last-push"
 LOCK_FILE = REPO_DIR / ".lock"
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
+# Prompt history; unlike transcripts it is not removed by cleanupPeriodDays.
+HISTORY_FILE = Path.home() / ".claude" / "history.jsonl"
 
 TZ = ZoneInfo("Europe/Berlin")
 KEEP_DAYS = 400
@@ -112,6 +115,27 @@ def count_prompts():
     return counts
 
 
+def count_history():
+    """Count typed inputs per day from history.jsonl, skipping slash commands."""
+    counts = {}
+    try:
+        with open(HISTORY_FILE, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                    text = (entry.get("display") or "").strip()
+                    if not text or text.startswith("/"):
+                        continue
+                    ts = datetime.fromtimestamp(entry["timestamp"] / 1000, timezone.utc)
+                except Exception:
+                    continue
+                day = ts.astimezone(TZ).date().isoformat()
+                counts[day] = counts.get(day, 0) + 1
+    except OSError:
+        pass
+    return counts
+
+
 def load_days(raw):
     try:
         days = json.loads(raw).get("days", {})
@@ -166,9 +190,12 @@ def main():
         days = load_days(ACTIVITY_FILE.read_text(encoding="utf-8"))
     except OSError:
         pass
-    for day, n in count_prompts().items():
-        if n > days.get(day, 0):
-            days[day] = n
+    # Per day keep the maximum of all sources so nothing is counted twice
+    # and nothing is lost when older transcripts get deleted.
+    for source in (count_prompts(), count_history()):
+        for day, n in source.items():
+            if n > days.get(day, 0):
+                days[day] = n
 
     cutoff = (datetime.now(TZ).date() - timedelta(days=KEEP_DAYS - 1)).isoformat()
     days = {d: n for d, n in sorted(days.items()) if n > 0 and d >= cutoff}
